@@ -35,8 +35,10 @@ innodb_flush_log_at_trx_commit=2
 [mysqld.1]
 server-id=1
 report-port=                @mysqld.1.port
-early_plugin_load=keyring_file.so
-keyring_file_data=@ENV.MYSQL_TMP_DIR/mysqld.1/keyring.1
+# Provisions component_keyring_file via a local manifest in the datadir.
+# Required by the suite-wide 'enc_on' combination (GCache / disk-page
+# encryption needs a keyring to store its master key).
+#!run-suite-setup-sh
 
 wsrep_provider=@ENV.WSREP_PROVIDER
 wsrep_cluster_address='gcomm://'
@@ -51,8 +53,10 @@ wsrep_node_incoming_address=127.0.0.1:@mysqld.1.port
 [mysqld.2]
 server-id=2
 report-port=                @mysqld.2.port
-early_plugin_load=keyring_file.so
-keyring_file_data=@ENV.MYSQL_TMP_DIR/mysqld.2/keyring.2
+# Provisions component_keyring_file via a local manifest in the datadir.
+# Required by the suite-wide 'enc_on' combination (GCache / disk-page
+# encryption needs a keyring to store its master key).
+#!run-suite-setup-sh
 
 wsrep_provider=@ENV.WSREP_PROVIDER
 wsrep_cluster_address='gcomm://'
