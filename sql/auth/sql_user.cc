@@ -895,6 +895,22 @@ static bool validate_password_require_current(
                  Str->current_auth.length);
       my_cleanse(const_cast<char *>(new_password), new_password_length);
     });
+#ifdef WITH_WSREP
+    /*
+      For SET PASSWORD the REPLACE clause and the PASSWORD REQUIRE CURRENT
+      policy are checked before total order isolation
+      (wsrep_prevalidate_set_password()). The statement is replicated
+      without the REPLACE clause and the appliers are not subject to the
+      policy, so they do not repeat these checks. When this function runs
+      again on the originating node inside total order isolation, the
+      current-password mismatch and the missing current password are not
+      reported again: the statement must end the same way on every node,
+      also when another change of the account was ordered in between.
+    */
+    const bool wsrep_replace_prevalidated =
+        WSREP(thd) && !thd->wsrep_applier &&
+        thd->lex->sql_command == SQLCOM_SET_PASSWORD && wsrep_thd_is_toi(thd);
+#endif /* WITH_WSREP */
     if (Str->uses_replace_clause) {
       int is_error = 0;
       Security_context *sctx = thd->security_context();
@@ -921,8 +937,14 @@ static bool validate_password_require_current(
       */
       if (acl_user->credentials[PRIMARY_CRED].m_auth_string.length == 0) {
         if (Str->current_auth.length > 0) {
-          my_error(ER_INCORRECT_CURRENT_PASSWORD, MYF(0));
-          return (true);
+#ifdef WITH_WSREP
+          if (!wsrep_replace_prevalidated) {
+#endif /* WITH_WSREP */
+            my_error(ER_INCORRECT_CURRENT_PASSWORD, MYF(0));
+            return (true);
+#ifdef WITH_WSREP
+          }
+#endif /* WITH_WSREP */
         }
         return (false);
       }
@@ -944,8 +966,14 @@ static bool validate_password_require_current(
                 Str->current_auth.str, (unsigned long)Str->current_auth.length,
                 &is_error) &&
             !is_error) {
-          my_error(ER_INCORRECT_CURRENT_PASSWORD, MYF(0));
-          return (true);
+#ifdef WITH_WSREP
+          if (!wsrep_replace_prevalidated) {
+#endif /* WITH_WSREP */
+            my_error(ER_INCORRECT_CURRENT_PASSWORD, MYF(0));
+            return (true);
+#ifdef WITH_WSREP
+          }
+#endif /* WITH_WSREP */
         }
       }
 
@@ -976,8 +1004,14 @@ static bool validate_password_require_current(
       if ((acl_user->password_require_current == Lex_acl_attrib_udyn::YES) ||
           (acl_user->password_require_current == Lex_acl_attrib_udyn::DEFAULT &&
            password_require_current)) {
-        my_error(ER_MISSING_CURRENT_PASSWORD, MYF(0));
-        return (true);
+#ifdef WITH_WSREP
+        if (!wsrep_replace_prevalidated) {
+#endif /* WITH_WSREP */
+          my_error(ER_MISSING_CURRENT_PASSWORD, MYF(0));
+          return (true);
+#ifdef WITH_WSREP
+        }
+#endif /* WITH_WSREP */
       }
     }
   }
@@ -2115,6 +2149,62 @@ bool set_and_validate_user_attributes(
   return (false);
 }
 
+#ifdef WITH_WSREP
+/*
+  Run the session-local SET PASSWORD checks -- the REPLACE '<current>'
+  clause, the PASSWORD REQUIRE CURRENT policy and the "changed characters"
+  strength check -- before the statement is replicated in total order
+  isolation.  The appliers do not run these checks (the replicated
+  statement has no REPLACE clause and the appliers are not subject to the
+  policy), so a statement that fails them must not be replicated:
+  otherwise it fails only on the originating node and that node is voted
+  out as inconsistent.
+
+  The checks are those of validate_password_require_current(); it runs all
+  of them here because the session is not in total order isolation yet.
+  That function wipes the passwords it is given, and change_password()
+  still needs them, so it gets copies.
+
+  Must be called with the ACL cache read lock held; acl_user is the
+  account being changed and is_privileged_user is computed by the caller
+  before the lock is taken.
+*/
+static bool wsrep_prevalidate_set_password(THD *thd, const LEX_USER *lex_user,
+                                           ACL_USER *acl_user,
+                                           const char *new_password,
+                                           const char *current_password,
+                                           bool is_privileged_user) {
+  assert(assert_acl_cache_read_lock(thd));
+
+  plugin_ref plugin = my_plugin_lock_by_name(nullptr, acl_user->plugin,
+                                             MYSQL_AUTHENTICATION_PLUGIN);
+  if (!plugin) {
+    my_error(ER_PLUGIN_IS_NOT_LOADED, MYF(0), acl_user->plugin.str);
+    return true;
+  }
+  st_mysql_auth *auth = (st_mysql_auth *)plugin_decl(plugin)->info;
+
+  LEX_USER user = *lex_user;
+  user.uses_replace_clause = current_password != nullptr;
+  user.current_auth = LexStringDupRootUnlessEmpty(
+      thd->mem_root,
+      LEX_CSTRING{current_password ? current_password : "",
+                  current_password ? strlen(current_password) : 0});
+  const size_t new_password_length = strlen(new_password);
+  char *new_password_copy = thd->strmake(new_password, new_password_length);
+  if (user.current_auth.str == nullptr || new_password_copy == nullptr) {
+    plugin_unlock(nullptr, plugin);
+    return true;
+  }
+
+  const bool res = validate_password_require_current(
+      thd, &user, acl_user, auth, new_password_copy,
+      (unsigned int)new_password_length, is_privileged_user, true);
+  plugin_unlock(nullptr, plugin);
+  return res;
+}
+#endif /* WITH_WSREP */
+
 /**
   Change a password hash for a user.
 
@@ -2178,6 +2268,11 @@ bool change_password(THD *thd, LEX_USER *lex_user, const char *new_password,
   const Save_and_Restore_binlog_format_state binlog_format_state(thd);
 #ifdef WITH_WSREP
   if (WSREP(thd) && !thd->wsrep_applier) {
+    /* Computed before the ACL read lock: check_access() on the mysql schema
+       may update the ACL cache, which must not happen under the read lock. */
+    const bool is_privileged_user =
+        is_privileged_user_for_credential_change(thd);
+
     /*
       Rewrite query to ensure it is safe to replay on slave thread with proper
       user context established (this is important if original query fails to
@@ -2204,9 +2299,23 @@ bool change_password(THD *thd, LEX_USER *lex_user, const char *new_password,
         my_error(ER_PASSWORD_NO_MATCH, MYF(0));
         return true;
       }
+
+      if (wsrep_prevalidate_set_password(thd, lex_user, acl_user, new_password,
+                                         current_password,
+                                         is_privileged_user)) {
+        return true;
+      }
     }
 
-    if (wsrep_rewrite_set_password_query(thd, lex_user, new_password)) {
+    DBUG_EXECUTE_IF("wsrep_set_password_before_toi", {
+      const char act[] =
+          "now SIGNAL wsrep_set_password_before_toi_reached "
+          "WAIT_FOR wsrep_set_password_before_toi_continue";
+      assert(!debug_sync_set_action(thd, STRING_WITH_LEN(act)));
+    });
+
+    if (wsrep_rewrite_set_password_query(thd, lex_user, new_password,
+                                         retain_current_password)) {
       return true;
     }
 

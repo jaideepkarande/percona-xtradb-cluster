@@ -3629,34 +3629,98 @@ bool wsrep_should_replicate_for_table(Table_ref * table_ref) {
   return false;
 }
 
-static std::string sql_escape(const std::string &s) {
+static std::string sql_escape(const CHARSET_INFO *cs, const std::string &s,
+                              bool escape_backslash) {
   std::string out;
   out.reserve(s.size() * 2);
-  for (char c : s) {
+  const char *p = s.data();
+  const char *end = p + s.size();
+  while (p < end) {
+    /* The appliers lex the statement in the session character set.  In
+       some multibyte character sets (e.g. sjis, gbk, big5) the second byte
+       of a character may be 0x5C, so a multibyte character is copied whole
+       and never escaped byte by byte. */
+    const unsigned mb_len = (cs && use_mb(cs)) ? my_ismbchar(cs, p, end) : 0;
+    if (mb_len > 1) {
+      out.append(p, mb_len);
+      p += mb_len;
+      continue;
+    }
+    const char c = *p++;
     if (c == '\'')
       out += "''";
+    else if (c == '\\' && escape_backslash)
+      /* The appliers parse the rewritten statement with the session's
+         sql_mode.  Unless NO_BACKSLASH_ESCAPES is set a backslash is an
+         escape character, so it must be doubled or the applied value (and
+         the parsing) would differ from the originating node. */
+      out += "\\\\";
     else
       out += c;
   }
   return out;
 }
 
+/*
+  Account names are kept in the system character set, while the appliers
+  parse the rewritten statement in the session character set and convert the
+  names back.  Convert a name to the session character set so that the
+  appliers end up with the same name.
+
+  @retval false  success, *out holds the converted name
+  @retval true   the name cannot be represented in the session character
+                 set; an error has been raised
+*/
+static bool wsrep_name_to_session_cs(const CHARSET_INFO *cs, const char *str,
+                                     size_t length, std::string *out) {
+  if (str == nullptr) {
+    out->clear();
+    return false;
+  }
+  if (cs == nullptr || my_charset_same(cs, system_charset_info)) {
+    out->assign(str, length);
+    return false;
+  }
+  String converted;
+  uint errors = 0;
+  if (converted.copy(str, length, system_charset_info, cs, &errors) || errors) {
+    const std::string name(str, length);
+    my_error(ER_CANNOT_CONVERT_STRING, MYF(0), name.c_str(),
+             system_charset_info->csname, cs->csname);
+    return true;
+  }
+  out->assign(converted.ptr(), converted.length());
+  return false;
+}
+
 static const std::string SET_PASSWORD_FOR_PREFIX = "SET PASSWORD FOR";
 
 /* Rewrite SET PASSWORD query on the server side with the proper escaping */
 bool wsrep_rewrite_set_password_query(THD *thd, const LEX_USER *lex_user,
-                                      const char *new_password) {
-  std::string user =
-      sql_escape(lex_user->user.str
-                     ? std::string(lex_user->user.str, lex_user->user.length)
-                     : "");
+                                      const char *new_password,
+                                      bool retain_current_password) {
+  const bool escape_backslash =
+      !(thd->variables.sql_mode & MODE_NO_BACKSLASH_ESCAPES);
 
-  std::string host =
-      sql_escape(lex_user->host.str
-                     ? std::string(lex_user->host.str, lex_user->host.length)
-                     : "");
+  const CHARSET_INFO *cs = thd->charset();
 
-  std::string pass = sql_escape(new_password ? new_password : "");
+  /* A name that cannot be written in the session character set would be
+     read as a different name by the appliers, so the statement is refused
+     before it is replicated. */
+  std::string user_name, host_name;
+  if (wsrep_name_to_session_cs(cs, lex_user->user.str, lex_user->user.length,
+                               &user_name) ||
+      wsrep_name_to_session_cs(cs, lex_user->host.str, lex_user->host.length,
+                               &host_name)) {
+    return true;
+  }
+
+  std::string user = sql_escape(cs, user_name, escape_backslash);
+
+  std::string host = sql_escape(cs, host_name, escape_backslash);
+
+  std::string pass =
+      sql_escape(cs, new_password ? new_password : "", escape_backslash);
 
   std::string comment = " /* proper escaping */";
 
@@ -3671,8 +3735,15 @@ bool wsrep_rewrite_set_password_query(THD *thd, const LEX_USER *lex_user,
     comment = "";
   });
 
+  /* The secondary password must exist on every node, so the RETAIN CURRENT
+     PASSWORD clause is replicated.  With the trailing clause or comment the
+     statement does not match the pattern of
+     rewrite_received_set_password_query(). */
+  const std::string retain =
+      retain_current_password ? " RETAIN CURRENT PASSWORD" : "";
+
   std::string query = SET_PASSWORD_FOR_PREFIX + " '" + user + "'@'" + host +
-                      "'='" + pass + "'" + comment;
+                      "'='" + pass + "'" + retain + comment;
 
   char *buff = (char *)thd->alloc(query.size() + 1);
   if (!buff) {
@@ -3714,9 +3785,13 @@ static std::string rewrite_received_set_password_query(
     host = m[2];
     pass = m[3];
 
-    // Re-escape
-    query_ret = SET_PASSWORD_FOR_PREFIX + " '" + sql_escape(user) + "'@'" +
-                sql_escape(host) + "'='" + sql_escape(pass) + "'";
+    // Re-escape. This legacy path only normalises the single quote that a
+    // sender of version 8.0.45 or older left unescaped; it must not introduce
+    // backslash doubling that such a sender did not intend.
+    query_ret = SET_PASSWORD_FOR_PREFIX + " '" +
+                sql_escape(nullptr, user, false) + "'@'" +
+                sql_escape(nullptr, host, false) + "'='" +
+                sql_escape(nullptr, pass, false) + "'";
   }
 
   return query_ret;

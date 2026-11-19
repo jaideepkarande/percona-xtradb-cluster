@@ -580,7 +580,8 @@ bool wsrep_keyring_component_loaded();
  * Rewrite the SET PASSWORD query into SET PASSWORD FOR before replication.
  */
 bool wsrep_rewrite_set_password_query(THD *thd, const LEX_USER *lex_user,
-                                      const char *new_password);
+                                      const char *new_password,
+                                      bool retain_current_password);
 
 /**
  * Fix replicated query string.
