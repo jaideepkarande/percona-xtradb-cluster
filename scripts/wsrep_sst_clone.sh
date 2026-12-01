@@ -531,8 +531,17 @@ then
     echo "continue" # donor can resume updating data
 
     WSREP_SST_OPT_REMOTE_HOST_WITH_PORT=$WSREP_SST_OPT_ADDR_LOCAL
-    WSREP_SST_OPT_REMOTE_HOST=$(echo $WSREP_SST_OPT_REMOTE_HOST_WITH_PORT | cut -d ':' -f 1)
-    WSREP_SST_OPT_REMOTE_HOSTPORT=$(echo $WSREP_SST_OPT_REMOTE_HOST_WITH_PORT | cut -d ':' -f 2)
+    # Reuse the address already parsed in wsrep_sst_common.sh (the --address
+    # handler sets WSREP_SST_OPT_HOST / WSREP_SST_OPT_PORT and handles IPv6
+    # correctly) instead of re-splitting on ':', which mangles "[ipv6]:port".
+    # Mirror the joiner's port handling: fall back to CLONE_INSTANCE_PORT when
+    # the address carries no explicit port, so both sides agree on the port.
+    WSREP_SST_OPT_REMOTE_HOST=$WSREP_SST_OPT_HOST
+    if [ -n "$WSREP_SST_OPT_PORT" ]; then
+        WSREP_SST_OPT_REMOTE_HOSTPORT=$WSREP_SST_OPT_PORT
+    else
+        WSREP_SST_OPT_REMOTE_HOSTPORT=$CLONE_INSTANCE_PORT
+    fi
 
     SST_HOST_STRIPPED=$(echo $WSREP_SST_OPT_REMOTE_HOST | sed 's/^\[//' | sed 's/\]$//')
 
@@ -836,16 +845,17 @@ then
     wsrep_log_debug "-> WSREP_SST_OPT_PORT $WSREP_SST_OPT_PORT"
     wsrep_log_debug "-> WSREP_SST_OPT_ADDR_LOCAL $WSREP_SST_OPT_ADDR_LOCAL"
 
-    IFS=':' read -ra my_array <<< "$WSREP_SST_OPT_ADDR_LOCAL"
-
-    lenAr=${#my_array[@]}
-    wsrep_log_debug "-> lenarray $lenAr"
-
-    if [ $lenAr -gt 1 ]; then
-        JOINER_CLONE_HOST=$(echo $WSREP_SST_OPT_ADDR_LOCAL | cut -d ':' -f 1)
-        JOINER_CLONE_PORT=$(echo $WSREP_SST_OPT_ADDR_LOCAL | cut -d ':' -f 2)
-     else
-        JOINER_CLONE_HOST="$WSREP_SST_OPT_ADDR_LOCAL"
+    # Host and port come from the address already parsed in wsrep_sst_common.sh
+    # (the --address handler, which sets WSREP_SST_OPT_HOST / WSREP_SST_OPT_PORT
+    # and handles IPv6 correctly). SST_HOST_STRIPPED is that host without IPv6
+    # brackets, which nc, the mysql client and --bind-address all require. The
+    # clone recipient must listen on a port distinct from the running mysqld, so
+    # when the address carries no explicit port we fall back to
+    # CLONE_INSTANCE_PORT.
+    JOINER_CLONE_HOST="$SST_HOST_STRIPPED"
+    if [ -n "$WSREP_SST_OPT_PORT" ]; then
+        JOINER_CLONE_PORT="$WSREP_SST_OPT_PORT"
+    else
         JOINER_CLONE_PORT=$CLONE_INSTANCE_PORT
     fi
 
