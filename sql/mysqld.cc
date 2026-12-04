@@ -9405,6 +9405,24 @@ static int init_server_components() {
   }
 #endif
 
+#ifdef WITH_WSREP
+  /*
+    Remove any clone SST donor account left behind by a donor that crashed
+    mid-donation (see dd::upgrade::remove_leftover_clone_sst_user). Best effort:
+    do not abort startup if the cleanup could not run.
+  */
+  if (!is_help_or_validate_option() && !opt_initialize) {
+    init_optimizer_cost_module(true);
+    if (bootstrap::run_bootstrap_thread(
+            nullptr, nullptr, &dd::upgrade::remove_leftover_clone_sst_user,
+            SYSTEM_THREAD_SERVER_UPGRADE)) {
+      LogErr(WARNING_LEVEL, ER_LOG_PRINTF_MSG,
+             "Could not run the leftover clone SST account cleanup. Ignoring.");
+    }
+    delete_optimizer_cost_module();
+  }
+#endif /* WITH_WSREP */
+
   /*
     Re-create non DD based system views after a) if we upgraded system
     schemas b) I_S system view version is changed and server system views

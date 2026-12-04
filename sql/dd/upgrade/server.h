@@ -83,6 +83,16 @@ bool no_server_upgrade_required();
 
 #ifdef WITH_WSREP
 bool upgrade_pxc_only(THD *thd);
+
+/**
+  Remove a leftover clone SST donor account ('clone_sst'@'%')
+  from the grant tables. Runs on every startup, before ACL is loaded, so it
+  edits the grant tables directly. Always returns false (never fails startup).
+
+  @param[in]  thd   Thread handle.
+  @retval false  Always.
+*/
+bool remove_leftover_clone_sst_user(THD *thd);
 #endif /* WITH_WSREP */
 
 bool I_S_upgrade_required();

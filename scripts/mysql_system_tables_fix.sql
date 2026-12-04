@@ -1409,7 +1409,7 @@ INSERT IGNORE INTO mysql.global_grants VALUES ('mysql.pxc.internal.session', 'lo
 
 #
 #  (additionally needed by sst_clone):
-#  GRANT BACKUP_ADMIN, EXECUTE ON *.* TO 'mysql.pxc.sst.role'@localhost WITH GRANT OPTION;
+#  GRANT BACKUP_ADMIN ON *.* TO 'mysql.pxc.sst.role'@localhost WITH GRANT OPTION;
 #  GRANT SELECT ON performance_schema.* TO 'mysql.pxc.sst.role'@localhost WITH GRANT OPTION;
 #
 #  Note: CREATE USER enables CREATE_ROLE and DROP_ROLE
@@ -1418,7 +1418,7 @@ INSERT IGNORE INTO mysql.global_grants VALUES ('mysql.pxc.internal.session', 'lo
 #  GRANT UPDATE, INSERT ON performance_schema.* TO 'mysql.pxc.sst.role'@localhost;
 
 # common
-INSERT IGNORE INTO mysql.user VALUES ('localhost','mysql.pxc.sst.role','N','N','N','N','N','N','Y','Y','Y','N','Y','N','N','N','N','Y','N','Y','Y','N','Y','N','N','N','N','Y','N','N','N','','','','',0,0,0,0,'caching_sha2_password','','Y',CURRENT_TIMESTAMP,NULL,'Y','Y','Y',NULL,NULL,NULL,NULL);
+INSERT IGNORE INTO mysql.user VALUES ('localhost','mysql.pxc.sst.role','N','N','N','N','N','N','Y','Y','Y','N','Y','N','N','N','N','Y','N','Y','N','N','Y','N','N','N','N','Y','N','N','N','','','','',0,0,0,0,'caching_sha2_password','','Y',CURRENT_TIMESTAMP,NULL,'Y','Y','Y',NULL,NULL,NULL,NULL);
 
 #  pxb-sst
 INSERT IGNORE INTO mysql.global_grants VALUES ('mysql.pxc.sst.role', 'localhost', 'BACKUP_ADMIN', 'Y');
@@ -1464,10 +1464,12 @@ INSERT IGNORE INTO mysql.tables_priv VALUES ('localhost', 'mysql', 'mysql.pxc.ss
 # upgrade.
 # INSERT IGNORE above does not change an existing row from older PXC.
 # A fresh install gets these from mysql_system_users.sql
-# (GRANT ... CREATE USER, SHUTDOWN, EXECUTE, ... WITH GRANT OPTION).
+# (GRANT ... CREATE USER, SHUTDOWN, ... WITH GRANT OPTION).
+# EXECUTE was granted to the role by older versions but nothing uses it, so
+# a fresh install no longer grants it; take it away here to match.
 UPDATE mysql.user SET
   Shutdown_priv = 'Y',
-  Execute_priv = 'Y',
+  Execute_priv = 'N',
   Grant_priv = 'Y',
   Create_user_priv = 'Y',
   Create_role_priv = 'Y',

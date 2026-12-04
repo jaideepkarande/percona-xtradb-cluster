@@ -128,7 +128,7 @@ CALL conditional_grants();
 DROP PROCEDURE conditional_grants;
 
 -- Common. WITH GRANT OPTION is needed by clone-sst script
-GRANT BACKUP_ADMIN, EXECUTE ON *.* TO 'mysql.pxc.sst.role'@localhost WITH GRANT OPTION;
+GRANT BACKUP_ADMIN ON *.* TO 'mysql.pxc.sst.role'@localhost WITH GRANT OPTION;
 
 -- The reason why we need SELECT on performance_schema.* is because both the SST script
 -- and PXB need to query keyring status and log_status PFS tables respectively.
