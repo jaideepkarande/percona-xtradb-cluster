@@ -81,7 +81,7 @@ pr:
   drafts: false
   branches:
     include:
-    - 8.4
+    - '*'
   paths:
     exclude:
     - doc
