@@ -1826,6 +1826,73 @@ bool setup_percona_telemetry(THD *thd [[maybe_unused]]) {
 }
 #endif /* HAVE_PERCONA_TELEMETRY */
 
+#ifdef WITH_WSREP
+/*
+  The clone SST donor account 'clone_sst'@'%' is created
+  unreplicated on a donor for the duration of a clone donation and dropped when
+  the donation ends (see scripts/wsrep_sst_clone.sh). A donor that crashed
+  between the creation and the drop can be left with the account; a node that
+  then rejoins without a full SST keeps it. Remove any such leftover at every
+  startup, before ACL is loaded.
+
+  ACL is not initialized at this point, so the grant tables are edited directly
+  instead of using DROP USER. Deleting the row from mysql.user removes the
+  account and its static global privileges; the dynamic privilege (BACKUP_ADMIN)
+  lives in mysql.global_grants and an older donor may also have left a
+  database-level grant in mysql.db, so clear those too.
+*/
+// TODO: rename 'clone_sst' to 'mysql.pxc.clone_sst.user' (matching the
+// 'mysql.pxc.sst.user' convention) when the next LTS line starts; keep it in
+// step with the account name in scripts/wsrep_sst_clone.sh.
+static const char *clone_sst_user_cleanup[] = {
+    "USE mysql;\n",
+    "DELETE FROM mysql.global_grants WHERE USER='clone_sst' AND HOST='%';\n",
+    "DELETE FROM mysql.db WHERE User='clone_sst' AND Host='%';\n",
+    "DELETE FROM mysql.user WHERE User='clone_sst' AND Host='%';\n",
+    nullptr};
+
+bool remove_leftover_clone_sst_user(THD *thd) {
+  handlerton *ddse = ha_resolve_by_legacy_type(thd, DB_TYPE_INNODB);
+  if (ddse->is_dict_readonly && ddse->is_dict_readonly()) {
+    // Read-only InnoDB: cannot write; such a node never donates.
+    return false;
+  }
+
+  Disable_autocommit_guard autocommit_guard(thd);
+  Bootstrap_error_handler bootstrap_error_handler;
+
+  Server_option_guard<bool> acl_guard(&opt_noacl, true);
+  Server_option_guard<bool> general_log_guard(&opt_general_log, false);
+  Server_option_guard<bool> slow_log_guard(&opt_slow_log, false);
+  Disable_binlog_guard disable_binlog(thd);
+  Disable_sql_log_bin_guard disable_sql_log_bin(thd);
+
+  bool err = false;
+
+  bootstrap_error_handler.set_log_error(false);
+  for (const char **query_ptr = &clone_sst_user_cleanup[0];
+       *query_ptr != nullptr; query_ptr++)
+    if (ignore_error_and_execute(thd, *query_ptr)) {
+      LogErr(WARNING_LEVEL, ER_LOG_PRINTF_MSG,
+             "Failed to remove a leftover clone SST account. Ignoring.");
+      break;
+    }
+  bootstrap_error_handler.set_log_error(true);
+
+  close_thread_tables(thd);
+  close_cached_tables(nullptr, nullptr, false, LONG_TIMEOUT);
+
+  // Best effort: commit whatever could be removed (the deletes run
+  // grants-first, so a partial run can only leave a less-privileged
+  // remnant), and never fail server startup because of this cleanup.
+  if (dd::end_transaction(thd, err)) {
+    LogErr(WARNING_LEVEL, ER_LOG_PRINTF_MSG,
+           "Failed to remove a leftover clone SST account. Ignoring.");
+  }
+  return false;
+}
+#endif /* WITH_WSREP */
+
 bool no_server_upgrade_required() {
   return !(
       dd::bootstrap::DD_bootstrap_ctx::instance().is_server_upgrade() ||

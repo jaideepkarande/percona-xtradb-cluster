@@ -1,0 +1,59 @@
+#
+# Verifies that a leftover clone SST donor account
+# ('clone_sst'@'%') found in the local grant tables at
+# startup is removed automatically, before client connections are
+# accepted. Such an account can be left behind if a clone SST donor
+# crashes after creating it but before it can drop it again.
+#
+# A single node is used so that the restart recovers from the node's own
+# data directory with no state transfer; the grant tables are therefore
+# carried across the restart untouched and the removal of the account
+# can only be the work of the startup cleanup. A second, unrelated local
+# account is seeded alongside and must survive, confirming both that the
+# data directory was preserved and that the cleanup targets
+# 'clone_sst' alone.
+#
+
+--let $galera_cluster_size = 1
+--source include/galera_cluster.inc
+
+--connection node_1
+
+# Seed both accounts without replicating them (SET wsrep_on = OFF), the
+# same way the donor creates the real clone SST account.
+SET SESSION wsrep_on = OFF;
+CREATE USER 'clone_sst'@'%' IDENTIFIED BY 'leftover_secret';
+GRANT BACKUP_ADMIN ON *.* TO 'clone_sst'@'%';
+CREATE USER 'bystander'@'%' IDENTIFIED BY 'bystander_secret';
+SET SESSION wsrep_on = ON;
+
+# Both accounts exist before the restart.
+SELECT COUNT(*) = 1 AS clone_sst_present
+  FROM mysql.user WHERE User = 'clone_sst' AND Host = '%';
+SELECT COUNT(*) = 1 AS bystander_present
+  FROM mysql.user WHERE User = 'bystander' AND Host = '%';
+
+# Restart the node. As the only cluster member it recovers from its own
+# data directory with no state transfer, preserving the grant tables.
+--source include/shutdown_mysqld.inc
+--let $_expect_file_name = $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+--source include/start_mysqld.inc
+--connection node_1
+--source include/wait_until_connected_again.inc
+--source include/galera_wait_ready.inc
+
+# The unrelated account survived -> data directory preserved and the
+# cleanup is specific to 'clone_sst'.
+SELECT COUNT(*) = 1 AS bystander_survived
+  FROM mysql.user WHERE User = 'bystander' AND Host = '%';
+
+# The leftover clone SST account and its grant were removed on startup.
+SELECT COUNT(*) = 0 AS clone_sst_removed_on_startup
+  FROM mysql.user WHERE User = 'clone_sst' AND Host = '%';
+SELECT COUNT(*) = 0 AS clone_sst_grant_removed
+  FROM mysql.global_grants WHERE User = 'clone_sst' AND Host = '%';
+
+# Remove the bystander account.
+SET SESSION wsrep_on = OFF;
+DROP USER 'bystander'@'%';
+SET SESSION wsrep_on = ON;

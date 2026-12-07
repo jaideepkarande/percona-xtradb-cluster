@@ -51,8 +51,8 @@ SHOW GRANTS FOR 'mysql.pxc.sst.role'@'localhost';
 --let $assert_cond = "[SELECT Shutdown_priv FROM mysql.user WHERE user = \'mysql.pxc.sst.role\' AND host = \'localhost\']" = "Y"
 --source include/assert.inc
 
---let $assert_text = Fresh install: mysql.user.Execute_priv = Y
---let $assert_cond = "[SELECT Execute_priv FROM mysql.user WHERE user = \'mysql.pxc.sst.role\' AND host = \'localhost\']" = "Y"
+--let $assert_text = Fresh install: mysql.user.Execute_priv = N
+--let $assert_cond = "[SELECT Execute_priv FROM mysql.user WHERE user = \'mysql.pxc.sst.role\' AND host = \'localhost\']" = "N"
 --source include/assert.inc
 
 --let $assert_text = Fresh install: mysql.user.Grant_priv = Y
@@ -102,7 +102,8 @@ SELECT * FROM t1 ORDER BY id;
 --echo #    PXC members.
 --echo #
 
-UPDATE mysql.user SET Shutdown_priv = 'N', Execute_priv = 'N', Grant_priv = 'N', Create_user_priv = 'N', Create_role_priv = 'N', Drop_role_priv = 'N' WHERE user = 'mysql.pxc.sst.role' AND host = 'localhost';
+# Older versions granted EXECUTE to the role; the upgrade must take it away.
+UPDATE mysql.user SET Shutdown_priv = 'N', Execute_priv = 'Y', Grant_priv = 'N', Create_user_priv = 'N', Create_role_priv = 'N', Drop_role_priv = 'N' WHERE user = 'mysql.pxc.sst.role' AND host = 'localhost';
 UPDATE mysql.global_grants SET WITH_GRANT_OPTION = 'N' WHERE user = 'mysql.pxc.sst.role' AND host = 'localhost' AND priv = 'BACKUP_ADMIN';
 UPDATE mysql.db SET Insert_priv = 'N', Update_priv = 'N', Grant_priv = 'N' WHERE user = 'mysql.pxc.sst.role' AND host = 'localhost' AND Db = 'performance_schema';
 FLUSH PRIVILEGES;
@@ -111,8 +112,8 @@ FLUSH PRIVILEGES;
 --echo # 4. Assert the broken state.
 --echo #
 
---let $assert_text = Broken: mysql.user privileges all flipped to N
---let $assert_cond = [SELECT COUNT(*) FROM mysql.user WHERE user = \'mysql.pxc.sst.role\' AND host = \'localhost\' AND Shutdown_priv = \'N\' AND Execute_priv = \'N\' AND Grant_priv = \'N\' AND Create_user_priv = \'N\' AND Create_role_priv = \'N\' AND Drop_role_priv = \'N\'] = 1
+--let $assert_text = Broken: mysql.user privileges all flipped
+--let $assert_cond = [SELECT COUNT(*) FROM mysql.user WHERE user = \'mysql.pxc.sst.role\' AND host = \'localhost\' AND Shutdown_priv = \'N\' AND Execute_priv = \'Y\' AND Grant_priv = \'N\' AND Create_user_priv = \'N\' AND Create_role_priv = \'N\' AND Drop_role_priv = \'N\'] = 1
 --source include/assert.inc
 
 --let $assert_text = Broken: mysql.db on performance_schema has Insert/Update/Grant flipped to N
@@ -173,8 +174,8 @@ SHOW GRANTS FOR 'mysql.pxc.sst.role'@'localhost';
 --let $assert_cond = "[SELECT Shutdown_priv FROM mysql.user WHERE user = \'mysql.pxc.sst.role\' AND host = \'localhost\']" = "Y"
 --source include/assert.inc
 
---let $assert_text = Post upgrade: mysql.user.Execute_priv = Y
---let $assert_cond = "[SELECT Execute_priv FROM mysql.user WHERE user = \'mysql.pxc.sst.role\' AND host = \'localhost\']" = "Y"
+--let $assert_text = Post upgrade: mysql.user.Execute_priv = N
+--let $assert_cond = "[SELECT Execute_priv FROM mysql.user WHERE user = \'mysql.pxc.sst.role\' AND host = \'localhost\']" = "N"
 --source include/assert.inc
 
 --let $assert_text = Post upgrade: mysql.user.Grant_priv = Y

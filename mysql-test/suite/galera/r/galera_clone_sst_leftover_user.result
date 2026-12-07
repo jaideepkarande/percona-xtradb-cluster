@@ -1,0 +1,29 @@
+SET SESSION wsrep_on = OFF;
+CREATE USER 'clone_sst'@'%' IDENTIFIED BY 'leftover_secret';
+GRANT BACKUP_ADMIN ON *.* TO 'clone_sst'@'%';
+CREATE USER 'bystander'@'%' IDENTIFIED BY 'bystander_secret';
+SET SESSION wsrep_on = ON;
+SELECT COUNT(*) = 1 AS clone_sst_present
+FROM mysql.user WHERE User = 'clone_sst' AND Host = '%';
+clone_sst_present
+1
+SELECT COUNT(*) = 1 AS bystander_present
+FROM mysql.user WHERE User = 'bystander' AND Host = '%';
+bystander_present
+1
+# restart
+SELECT COUNT(*) = 1 AS bystander_survived
+FROM mysql.user WHERE User = 'bystander' AND Host = '%';
+bystander_survived
+1
+SELECT COUNT(*) = 0 AS clone_sst_removed_on_startup
+FROM mysql.user WHERE User = 'clone_sst' AND Host = '%';
+clone_sst_removed_on_startup
+1
+SELECT COUNT(*) = 0 AS clone_sst_grant_removed
+FROM mysql.global_grants WHERE User = 'clone_sst' AND Host = '%';
+clone_sst_grant_removed
+1
+SET SESSION wsrep_on = OFF;
+DROP USER 'bystander'@'%';
+SET SESSION wsrep_on = ON;

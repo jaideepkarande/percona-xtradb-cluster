@@ -1,0 +1,28 @@
+SET SESSION wsrep_on = OFF;
+CREATE USER 'app'@'%' IDENTIFIED BY 'app_secret';
+SET SESSION wsrep_on = ON;
+CALL mtr.add_suppression("Refusing clone SST request:");
+CALL mtr.add_suppression("Process completed with error:");
+CALL mtr.add_suppression("Command did not run:");
+CALL mtr.add_suppression("WSREP-SST:");
+CALL mtr.add_suppression("SST preparation failed");
+CALL mtr.add_suppression("SST failed");
+CALL mtr.add_suppression("State transfer to .* failed");
+CALL mtr.add_suppression("Failed to remove page file");
+CALL mtr.add_suppression("Protocol violation\\. JOIN message sender 1\\.0 \\(.*\\) is not in state transfer \\(SYNCED\\)");
+Shutting down node #2 to free its ports for garbd ...
+Requesting a clone SST from node #1 under a foreign account name ...
+include/wait_for_pattern_in_file.inc [Refusing clone SST request: unexpected remote user name]
+Stopping garbd ...
+SELECT COUNT(*) = 1 AS app_account_untouched
+FROM mysql.user WHERE User = 'app' AND Host = '%';
+app_account_untouched
+1
+SET SESSION wsrep_on = OFF;
+DROP USER 'app'@'%';
+SET SESSION wsrep_on = ON;
+Restarting node #2 to satisfy MTR's end-of-test checks ...
+# restart
+CALL mtr.add_suppression("Protocol violation\\. JOIN message sender 1\\.0 \\(.*\\) is not in state transfer \\(SYNCED\\)");
+CALL mtr.add_suppression("Failed to remove page file");
+CALL mtr.add_suppression("Protocol violation\\. JOIN message sender 1\\.0 \\(.*\\) is not in state transfer \\(SYNCED\\)");

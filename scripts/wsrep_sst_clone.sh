@@ -101,6 +101,17 @@ readonly EPIPE=32
 readonly ENODATA=61
 readonly ETIMEDOUT=110
 readonly EALREADY=114
+
+# Fixed account name used for the clone SST handshake. The joiner creates this
+# account and advertises it to the donor; the donor validates the requested name
+# against it and refuses anything else. Defined once and reused on both sides.
+# TODO: rename to "mysql.pxc.clone_sst.user" (matching the "mysql.pxc.sst.user"
+# convention) when the next LTS line starts. It is kept as "clone_sst" here
+# because clone SST is version-compatible across patch levels within a series, so
+# a rolling upgrade can pair a not-yet-upgraded joiner (still advertising the old
+# name) with an upgraded donor; renaming now would make that donor reject it.
+readonly CLONE_SST_USER_NAME="clone_sst"
+
 CLEANUP_CLONE_PLUGIN=""
 CLONE_USER=""
 NC_PID=""
@@ -194,6 +205,13 @@ cleanup_donor()
         CLEANUP_CLONE_PLUGIN="UNINSTALL PLUGIN CLONE;"
     fi
     if [ ! "$WSREP_SST_OPT_REMOTE_JOINER_USER" == "" ]; then
+        # DROP USER does not close sessions that are already connected.
+        # Kill any live sessions of this account
+        # before dropping it. The admin SST role has PROCESS and the privilege
+        # to kill other sessions.
+        for sess_id in $($MYSQL_ACLIENT -NB -e "SELECT id FROM information_schema.processlist WHERE user = '$WSREP_SST_OPT_REMOTE_JOINER_USER'" 2>/dev/null); do
+            $MYSQL_ACLIENT -e "KILL $sess_id" 2>/dev/null || :
+        done
         $MYSQL_ACLIENT -e "SET wsrep_on=OFF; DROP USER IF EXISTS '$WSREP_SST_OPT_REMOTE_JOINER_USER'@'%'; $CLEANUP_CLONE_PLUGIN" || :
     fi
 
@@ -554,6 +572,13 @@ then
     # Split auth string at the last ':'
     if test -z "$WSREP_SST_OPT_USER";   then wsrep_log_error "USER cannot be empty";   safe_exit $EINVAL; fi
     if test -z "$WSREP_SST_OPT_REMOTE_JOINER_USER"; then wsrep_log_error "REMOTE_USER cannot be empty"; safe_exit $EINVAL; fi
+
+    # Validate the requested name and refuse anything
+    # else before creating or dropping any account.
+    if [ "$WSREP_SST_OPT_REMOTE_JOINER_USER" != "$CLONE_SST_USER_NAME" ]; then
+        wsrep_log_error "Refusing clone SST request: unexpected remote user name"
+        safe_exit $EINVAL
+    fi
     if test -z "$WSREP_SST_OPT_PORT";   then wsrep_log_error "PORT cannot be empty";   safe_exit $EINVAL; fi
     if test -z "$WSREP_SST_OPT_SOCKET"; then wsrep_log_error "SOCKET cannot be empty"; safe_exit $EINVAL; fi
 
@@ -603,8 +628,6 @@ cat << EOF > "$CLONE_PREPARE_SQL"
 SET wsrep_on=OFF;
 CREATE USER "$WSREP_SST_OPT_REMOTE_JOINER_USER"@"%" IDENTIFIED BY '$WSREP_SST_OPT_REMOTE_JOINER_PSWD' $REQUIRE_SSL;
 GRANT BACKUP_ADMIN ON *.* TO "$WSREP_SST_OPT_REMOTE_JOINER_USER"@"%";
-GRANT SELECT ON performance_schema.* TO "$WSREP_SST_OPT_REMOTE_JOINER_USER"@"%";
-GRANT EXECUTE ON *.* TO "$WSREP_SST_OPT_REMOTE_JOINER_USER"@"%";
 EOF
         RC=0
         export MYSQL_PWD=$ADMIN_PSWD
@@ -705,6 +728,13 @@ EOF
             esac
             safe_exit $RC
         fi
+
+        # The recipient has finished cloning and will not connect again, so the
+        # donor clone account is no longer needed. Remove it (and restore the
+        # clone plugin state) now. The cleanup is done, so disarm the EXIT trap
+        # to keep it from running a second time.
+        cleanup_donor
+        trap - EXIT
     else # BYPASS
         wsrep_log_info "Bypassing state dump."
 
@@ -930,7 +960,7 @@ then
 
     # Define USER and PW
     CLONE_PSWD=$(wsrep_gen_secret)"$PSWD_POLICY$SST_PASSWORD_SUFFIX"
-    CLONE_USER="clone_sst"
+    CLONE_USER="$CLONE_SST_USER_NAME"
 
     ##################################################################################################
     # LET US Move the send of the READY here.
@@ -1249,8 +1279,8 @@ EOF
     fi
 cat << EOF > "$CLONE_SQL"
 SET SESSION sql_log_bin=OFF;
-DROP USER IF EXISTS $CLONE_USER@'%';
-DROP USER IF EXISTS $CLONE_USER@'localhost';
+DROP USER IF EXISTS '$CLONE_USER'@'%';
+DROP USER IF EXISTS '$CLONE_USER'@'localhost';
 DROP USER IF EXISTS 'mysql.pxc.sst.user'@'localhost';
 $CLEANUP_CLONE_PLUGIN_SQL
 SHUTDOWN;
