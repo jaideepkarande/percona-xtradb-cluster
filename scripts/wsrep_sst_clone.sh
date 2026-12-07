@@ -531,8 +531,17 @@ then
     echo "continue" # donor can resume updating data
 
     WSREP_SST_OPT_REMOTE_HOST_WITH_PORT=$WSREP_SST_OPT_ADDR_LOCAL
-    WSREP_SST_OPT_REMOTE_HOST=$(echo $WSREP_SST_OPT_REMOTE_HOST_WITH_PORT | cut -d ':' -f 1)
-    WSREP_SST_OPT_REMOTE_HOSTPORT=$(echo $WSREP_SST_OPT_REMOTE_HOST_WITH_PORT | cut -d ':' -f 2)
+    # Reuse the address already parsed in wsrep_sst_common.sh (the --address
+    # handler sets WSREP_SST_OPT_HOST / WSREP_SST_OPT_PORT and handles IPv6
+    # correctly) instead of re-splitting on ':', which mangles "[ipv6]:port".
+    # Mirror the joiner's port handling: fall back to CLONE_INSTANCE_PORT when
+    # the address carries no explicit port, so both sides agree on the port.
+    WSREP_SST_OPT_REMOTE_HOST=$WSREP_SST_OPT_HOST
+    if [ -n "$WSREP_SST_OPT_PORT" ]; then
+        WSREP_SST_OPT_REMOTE_HOSTPORT=$WSREP_SST_OPT_PORT
+    else
+        WSREP_SST_OPT_REMOTE_HOSTPORT=$CLONE_INSTANCE_PORT
+    fi
 
     SST_HOST_STRIPPED=$(echo $WSREP_SST_OPT_REMOTE_HOST | sed 's/^\[//' | sed 's/\]$//')
 
@@ -836,16 +845,17 @@ then
     wsrep_log_debug "-> WSREP_SST_OPT_PORT $WSREP_SST_OPT_PORT"
     wsrep_log_debug "-> WSREP_SST_OPT_ADDR_LOCAL $WSREP_SST_OPT_ADDR_LOCAL"
 
-    IFS=':' read -ra my_array <<< "$WSREP_SST_OPT_ADDR_LOCAL"
-
-    lenAr=${#my_array[@]}
-    wsrep_log_debug "-> lenarray $lenAr"
-
-    if [ $lenAr -gt 1 ]; then
-        JOINER_CLONE_HOST=$(echo $WSREP_SST_OPT_ADDR_LOCAL | cut -d ':' -f 1)
-        JOINER_CLONE_PORT=$(echo $WSREP_SST_OPT_ADDR_LOCAL | cut -d ':' -f 2)
-     else
-        JOINER_CLONE_HOST="$WSREP_SST_OPT_ADDR_LOCAL"
+    # Host and port come from the address already parsed in wsrep_sst_common.sh
+    # (the --address handler, which sets WSREP_SST_OPT_HOST / WSREP_SST_OPT_PORT
+    # and handles IPv6 correctly). SST_HOST_STRIPPED is that host without IPv6
+    # brackets, which nc, the mysql client and --bind-address all require. The
+    # clone recipient must listen on a port distinct from the running mysqld, so
+    # when the address carries no explicit port we fall back to
+    # CLONE_INSTANCE_PORT.
+    JOINER_CLONE_HOST="$SST_HOST_STRIPPED"
+    if [ -n "$WSREP_SST_OPT_PORT" ]; then
+        JOINER_CLONE_PORT="$WSREP_SST_OPT_PORT"
+    else
         JOINER_CLONE_PORT=$CLONE_INSTANCE_PORT
     fi
 
@@ -885,13 +895,28 @@ then
     wsrep_log_debug "-> CLONE_SOCK $CLONE_SOCK "
     wsrep_log_debug "-> CLONE_LIBS $CLONE_LIBS "
 
+    # Restrict the temporary clone instance's TCP listener to the SST receive
+    # address only. The donor must reach it over TCP to drive CLONE INSTANCE,
+    # but the inherited bind_address default (*) would also expose the instance
+    # on loopback and every other interface to any local user. Binding to the
+    # advertised receive address keeps the donor path working while closing the
+    # 127.0.0.1 route when that address is a routable IP.
+    if [ -n "$JOINER_CLONE_HOST" ] \
+       && [ "$JOINER_CLONE_HOST" != "*" ] \
+       && [ "$JOINER_CLONE_HOST" != "0.0.0.0" ] \
+       && [ "$JOINER_CLONE_HOST" != "::" ]; then
+        BIND_ADDRESS_OPTION="--bind-address='$JOINER_CLONE_HOST'"
+    else
+        BIND_ADDRESS_OPTION=""
+    fi
+
     DEFAULT_OPTIONS=" \
      $DEFAULTS_FILE_OPTION \
      $DEFAULTS_GROUP_OPTION \
      $INVARIANT_OPTIONS \
      --datadir='$WSREP_SST_OPT_DATA' \
      --wsrep_on=0 \
-     --secure_file_priv='' \
+     --secure_file_priv=NULL \
      --socket='$CLONE_SOCK' \
      --log_error='$CLONE_ERR' \
      --pid_file='$CLONE_PID_FILE' \
@@ -1107,13 +1132,13 @@ then
     # by default exists user ''@'localhost' and shadows every user with '%'.
  cat << EOF > "$CLONE_SQL"
  SET SESSION sql_log_bin=OFF;
+ ALTER USER IF EXISTS 'root'@'localhost' ACCOUNT LOCK;
  CREATE USER '$CLONE_USER'@'%' IDENTIFIED $WITH_OPTION BY '$CLONE_PSWD';
  GRANT CLONE_ADMIN, SYSTEM_VARIABLES_ADMIN, SUPER, SHUTDOWN, EXECUTE ON *.* to '$CLONE_USER'@'%';
  GRANT INSERT ON mysql.plugin TO '$CLONE_USER'@'%';
  GRANT SELECT,UPDATE,INSERT ON performance_schema.* TO '$CLONE_USER'@'%';
  CREATE USER '$CLONE_USER'@'localhost' IDENTIFIED $WITH_OPTION BY '$CLONE_PSWD';
  GRANT CLONE_ADMIN, SYSTEM_VARIABLES_ADMIN, SUPER, SHUTDOWN, EXECUTE ON *.* TO '$CLONE_USER'@'localhost';
- GRANT EXECUTE ON *.* TO '$CLONE_USER'@'localhost';
  GRANT INSERT ON mysql.plugin TO '$CLONE_USER'@'localhost';
  GRANT SELECT,UPDATE,INSERT ON performance_schema.* TO '$CLONE_USER'@'localhost';
 EOF
@@ -1128,6 +1153,7 @@ EOF
 
     # HERE We start the instance that will get the clone and pass the CLONE_SQL file to create user
     eval $CLONE_ENV $CLONE_BINARY $DEFAULT_OPTIONS \
+        $BIND_ADDRESS_OPTION \
         --wsrep_provider=none --init_file="$CLONE_SQL" >> $CLONE_ERR &
 
     if [ $? -ne 0 ]; then
@@ -1144,12 +1170,14 @@ EOF
     done
     CLONE_INSTANCE_PID=$(cat "$CLONE_PID_FILE")
 
+    export MYSQL_PWD=$CLONE_PSWD
+
     if [ -n "$WSREP_LOG_DEBUG" ]; then
-        GRANTS=$($MYSQL_ACLIENT -uroot -NB -e "show grants for '$CLONE_USER'@'localhost'")
+        # Connect as the clone SST user; root is locked on the recipient. The
+        # password comes from MYSQL_PWD exported just above.
+        GRANTS=$($MYSQL_ACLIENT -NB -e "show grants for '$CLONE_USER'@'localhost'")
         wsrep_log_debug "-> Clone user grants: $GRANTS"
     fi
-
-    export MYSQL_PWD=$CLONE_PSWD
 #    wsrep_log_debug "-> Exported MySQL password $MYSQL_PWD"
 
     wsrep_log_info "Waiting for clone recipient daemon to be ready for connections at port $JOINER_CLONE_PORT"
@@ -1200,6 +1228,14 @@ EOF
 
     CLONE_INSTANCE_PID=""
 
+    # Drop any persisted-system-variable file before the node is handed back.
+    # The clone does not propagate mysqld-auto.cnf and the pre-SST copy was
+    # already removed during datadir cleanup, so a file present now could only
+    # have been written against the temporary recipient instance. Removing it
+    # prevents a persisted variable (e.g. wsrep_notify_cmd, wsrep_provider)
+    # from surviving into the real node start.
+    rm -f "$WSREP_SST_OPT_DATA/mysqld-auto.cnf" || :
+
     # Execute first restart for
     wsrep_log_info "FIRST RESTART to fix the dictionary"
     wsrep_log_info "Performing data recovery"
@@ -1220,7 +1256,7 @@ $CLEANUP_CLONE_PLUGIN_SQL
 SHUTDOWN;
 EOF
 
-    eval $CLONE_ENV $CLONE_BINARY $DEFAULT_OPTIONS --wsrep_provider=none --init_file="$CLONE_SQL"
+    eval $CLONE_ENV $CLONE_BINARY $DEFAULT_OPTIONS $BIND_ADDRESS_OPTION --wsrep_provider=none --init_file="$CLONE_SQL"
     cleanup_exit_code=$?
     if [ $cleanup_exit_code -ne 0 ]; then
         wsrep_log_error "Clone instance cleanup failed with exit code: $cleanup_exit_code"
