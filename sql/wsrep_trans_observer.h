@@ -86,6 +86,20 @@ static inline bool wsrep_has_changes(THD *thd) {
 }
 
 /*
+  True if the session holds an explicit backup lock, i.e. LOCK
+  INSTANCE FOR BACKUP (BACKUP_LOCK, MDL_SHARED, explicit) or LOCK TABLES FOR
+  BACKUP (backup_tables_lock). Such a session must not replicate: a write-set
+  or TOI it issues can be ordered behind a remote TOI that waits for the same
+  backup lock, and neither can then finish. The TOI applier takes
+  MDL_INTENTION_EXCLUSIVE only, which does not satisfy this check.
+ */
+static inline bool wsrep_holds_explicit_backup_lock(THD *thd) {
+  return thd->backup_tables_lock.is_acquired() ||
+         thd->mdl_context.owns_equal_or_stronger_lock(
+             MDL_key::BACKUP_LOCK, "", "", MDL_SHARED);
+}
+
+/*
   Check if an active transaction has been BF aborted.
  */
 static inline bool wsrep_is_bf_aborted(THD *thd) {
@@ -146,6 +160,16 @@ static inline int wsrep_after_row(THD *thd, bool) {
     if (wsrep_check_pk(thd)) {
       return 1;
     } else if (wsrep_streaming_enabled(thd)) {
+      /*
+        With streaming replication a fragment is replicated here,
+        before commit, so the commit-time check in ha_prepare_low() would come
+        too late. Refuse the row while the session holds an explicit backup
+        lock, so no fragment is replicated.
+      */
+      if (wsrep_holds_explicit_backup_lock(thd)) {
+        my_error(ER_CANT_EXECUTE_WITH_BACKUP_LOCK, MYF(0));
+        return 1;
+      }
       return thd->wsrep_cs().after_row();
     }
   }

@@ -3078,6 +3078,23 @@ int wsrep_to_isolation_begin(THD *thd, const char *db_, const char *table_,
   assert(wsrep_thd_is_local(thd));
   assert(thd->wsrep_trx().ws_meta().seqno().is_undefined());
 
+  /*
+    A session holding LOCK INSTANCE FOR BACKUP (or LOCK TABLES FOR
+    BACKUP) must not start a TOI. If a remote TOI is ordered before it, that
+    TOI's applier on this node waits for the backup lock this session holds,
+    while this session's TOI waits for the remote TOI to finish, and neither
+    can proceed. The DDL is refused locally before anything is replicated, the
+    same way as for LOCK TABLES FOR BACKUP. The check runs before the
+    OSU method is chosen, so RSU DDL from the holder is refused too, as it is
+    for LOCK TABLES FOR BACKUP. The lock order of a TOI relies on this rule:
+    it takes BACKUP_LOCK before the global read lock, so no TOI may wait with
+    the backup lock held by its own session.
+  */
+  if (wsrep_holds_explicit_backup_lock(thd)) {
+    my_error(ER_CANT_EXECUTE_WITH_BACKUP_LOCK, MYF(0));
+    return -1;
+  }
+
   /* TOI protection against FTWRL */
   if (thd->global_read_lock.can_acquire_protection()) {
     WSREP_DEBUG("Aborting TOI: Global Read-Lock (FTWRL) in place: %s %u",

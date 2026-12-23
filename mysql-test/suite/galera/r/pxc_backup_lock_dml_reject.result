@@ -1,0 +1,52 @@
+#
+# 1. Create table t1 on node_1, wait for it on node_2.
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, 10);
+#
+# 2. LOCK INSTANCE FOR BACKUP: INSERT is rejected, not replicated.
+#
+LOCK INSTANCE FOR BACKUP;
+INSERT INTO t1 VALUES (2, 20);
+ERROR HY000: Can't execute the query because you have a conflicting backup lock
+include/assert.inc [wsrep_last_committed must not advance on node_1 -- INSERT was not replicated]
+include/assert.inc [row (2, 20) must not exist on node_1]
+UNLOCK INSTANCE;
+#
+# 3. LOCK TABLES FOR BACKUP: INSERT is rejected, not replicated.
+#
+LOCK TABLES FOR BACKUP;
+INSERT INTO t1 VALUES (3, 30);
+ERROR HY000: Can't execute the query because you have a conflicting backup lock
+include/assert.inc [wsrep_last_committed must not advance on node_1 -- INSERT under LOCK TABLES FOR BACKUP was not replicated]
+include/assert.inc [row (3, 30) must not exist on node_1]
+UNLOCK TABLES;
+#
+# 4. Read-only statements still run under LOCK INSTANCE FOR BACKUP.
+#
+LOCK INSTANCE FOR BACKUP;
+SELECT COUNT(*) AS rows_in_t1 FROM t1;
+rows_in_t1
+1
+UNLOCK INSTANCE;
+#
+# 5. Remote DDL waits for the backup lock on node_1; the holder's INSERT
+#    (wsrep_sync_wait=0) is refused and not replicated.
+#
+SET SESSION wsrep_sync_wait = 0;
+LOCK INSTANCE FOR BACKUP;
+ALTER TABLE t1 ADD KEY k_a (a);
+INSERT INTO t1 VALUES (4, 40);
+ERROR HY000: Can't execute the query because you have a conflicting backup lock
+UNLOCK INSTANCE;
+SET SESSION wsrep_sync_wait = 15;
+include/assert.inc [row (4, 40) must not exist on node_1 -- refused INSERT was not replicated]
+include/assert.inc [row (4, 40) must not exist on node_2 either]
+#
+# 6. After UNLOCK, INSERT on node_1 is replicated normally.
+#
+INSERT INTO t1 VALUES (6, 60);
+#
+# 7. Cleanup.
+#
+DROP TABLE t1;

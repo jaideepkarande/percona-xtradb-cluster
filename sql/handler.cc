@@ -2576,6 +2576,22 @@ int ha_prepare_low(THD *thd, bool all) {
         }
       }
 
+      /*
+        Refuse to replicate a write-set from a session that holds an
+        explicit backup lock. Checked before wsrep_before_prepare(), so nothing
+        is replicated and the transaction is rolled back locally. Done as a
+        separate check, because when wsrep_before_prepare() fails the code
+        below replaces the error with ER_LOCK_DEADLOCK. Streaming fragments,
+        which replicate before commit, are refused in wsrep_after_row().
+      */
+      if (run_wsrep_hooks && (ht->flags & HTON_WSREP_REPLICATION) &&
+          wsrep_has_changes(thd) && !wsrep_thd_is_applying(thd) &&
+          wsrep_holds_explicit_backup_lock(thd)) {
+        my_error(ER_CANT_EXECUTE_WITH_BACKUP_LOCK, MYF(0));
+        error = 1;
+        continue;
+      }
+
       if (run_wsrep_hooks && (ht->flags & HTON_WSREP_REPLICATION) &&
           (err = wsrep_before_prepare(thd, all))) {
         // before prepare can fail during certify due to local certification

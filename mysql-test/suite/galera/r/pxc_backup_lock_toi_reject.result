@@ -20,13 +20,17 @@ UNLOCK TABLES;
 #
 ALTER TABLE t1 DROP KEY k_a;
 #
-# 4. LOCK INSTANCE FOR BACKUP with same-session DDL is replicated.
+# 4. LOCK INSTANCE FOR BACKUP with same-session DDL fails.
 #
 ALTER TABLE t1 ADD KEY k_a (a);
 LOCK INSTANCE FOR BACKUP;
 ALTER TABLE t1 DROP KEY k_a;
+ERROR HY000: Can't execute the query because you have a conflicting backup lock
+include/assert.inc [k_a index must still exist on node_1 (statement rejected locally)]
+include/assert.inc [wsrep_last_committed must not advance on node_1 -- ALTER was not replicated]
 UNLOCK INSTANCE;
-include/assert.inc [k_a index must be dropped on node_1 -- LOCK INSTANCE FOR BACKUP allows same-session DDL]
+ALTER TABLE t1 DROP KEY k_a;
+include/assert.inc [k_a index must be dropped on node_1 after UNLOCK INSTANCE]
 #
 # 5. Cleanup.
 #
