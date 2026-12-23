@@ -9,16 +9,19 @@
 #
 # This test proves the DDL is now rejected immediately, before it ever
 # reaches TOI/replication, so peers never see it and no divergence occurs.
-# It also proves LOCK INSTANCE FOR BACKUP (the ticket's "no problem" case)
-# keeps working exactly as before: same-session DDL still succeeds and
-# still replicates normally.
+# LOCK INSTANCE FOR BACKUP is treated the same way. A
+# session holding it cannot start a TOI, so same-session DDL fails with
+# ER_CANT_EXECUTE_WITH_BACKUP_LOCK before replication. Before this change it was
+# replicated, and a remote DDL waiting on the backup lock could then deadlock.
 #
 ################################################################################
 # 1. Create table t1 on node_1, wait for it on node_2.
 # 2. LOCK TABLES FOR BACKUP + same-session ALTER TABLE fails immediately with
 #    ER_CANT_EXECUTE_WITH_BACKUP_LOCK; the index change never reaches node_2.
 # 3. After UNLOCK, the same ALTER TABLE succeeds and replicates normally.
-# 4. LOCK INSTANCE FOR BACKUP with same-session DDL is replicated.
+# 4. LOCK INSTANCE FOR BACKUP + same-session ALTER TABLE fails with
+#    ER_CANT_EXECUTE_WITH_BACKUP_LOCK and is not replicated; after
+#    UNLOCK INSTANCE the same ALTER TABLE succeeds and replicates.
 # 5. Cleanup.
 ################################################################################
 --source include/galera_cluster.inc
@@ -84,7 +87,7 @@ ALTER TABLE t1 DROP KEY k_a;
 --source include/wait_condition.inc
 
 --echo #
---echo # 4. LOCK INSTANCE FOR BACKUP with same-session DDL is replicated.
+--echo # 4. LOCK INSTANCE FOR BACKUP with same-session DDL fails.
 --echo #
 
 --connection node_1
@@ -95,11 +98,25 @@ ALTER TABLE t1 ADD KEY k_a (a);
 --source include/wait_condition.inc
 
 --connection node_1
+--let $wsrep_last_committed_before = `SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'wsrep_last_committed'`
+
 LOCK INSTANCE FOR BACKUP;
+--error ER_CANT_EXECUTE_WITH_BACKUP_LOCK
 ALTER TABLE t1 DROP KEY k_a;
+
+--let $assert_text = k_a index must still exist on node_1 (statement rejected locally)
+--let $assert_cond = COUNT(*) = 1 FROM information_schema.statistics WHERE TABLE_NAME="t1" AND INDEX_NAME="k_a" AND TABLE_SCHEMA=DATABASE()
+--source include/assert.inc
+
+--let $assert_text = wsrep_last_committed must not advance on node_1 -- ALTER was not replicated
+--let $assert_cond = (SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = "wsrep_last_committed") = $wsrep_last_committed_before
+--source include/assert.inc
+
 UNLOCK INSTANCE;
 
---let $assert_text = k_a index must be dropped on node_1 -- LOCK INSTANCE FOR BACKUP allows same-session DDL
+ALTER TABLE t1 DROP KEY k_a;
+
+--let $assert_text = k_a index must be dropped on node_1 after UNLOCK INSTANCE
 --let $assert_cond = COUNT(*) = 0 FROM information_schema.statistics WHERE TABLE_NAME="t1" AND INDEX_NAME="k_a" AND TABLE_SCHEMA=DATABASE()
 --source include/assert.inc
 

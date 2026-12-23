@@ -88,12 +88,16 @@ CREATE TABLE t1 (id INT PRIMARY KEY, a INT);
 --echo #
 
 LOCK INSTANCE FOR BACKUP;
+# DDL from the session holding LOCK INSTANCE is rejected before TOI,
+# so it is never replicated.
+--error ER_CANT_EXECUTE_WITH_BACKUP_LOCK
 CREATE TABLE t2 (id INT PRIMARY KEY, a INT);
 # You can still execute FTRWL if parallel TO isolation is not ongoing
 # pause will not block so FTRWL passes
 FLUSH TABLES WITH READ LOCK;
-# Due to FTRWL DDL will fail.
---error ER_CANT_UPDATE_WITH_READLOCK
+# Due to LOCK INSTANCE the DDL is rejected for the backup lock before
+# it reaches the global read lock check.
+--error ER_CANT_EXECUTE_WITH_BACKUP_LOCK
 CREATE TABLE t3 (id INT PRIMARY KEY, a INT);
 UNLOCK TABLES;
 UNLOCK INSTANCE;

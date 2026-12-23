@@ -1,0 +1,154 @@
+################################################################################
+#
+# A session holding an explicit backup lock must not replicate DML.
+#
+# LOCK INSTANCE FOR BACKUP and LOCK TABLES FOR BACKUP make the holding session
+# fail DML with ER_CANT_EXECUTE_WITH_BACKUP_LOCK before its write-set is
+# replicated, so nothing is ordered behind a remote DDL that waits for the
+# same backup lock. Before this change the write-set was replicated, and the
+# holder's commit and the remote DDL's apply then waited on each other.
+#
+# The DDL side of the same rule is tested in pxc_backup_lock_toi_reject.test.
+#
+# 1. Create table t1 on node_1, wait for it on node_2.
+# 2. LOCK INSTANCE FOR BACKUP on node_1: INSERT fails, wsrep_last_committed
+#    does not advance.
+# 3. LOCK TABLES FOR BACKUP on node_1: INSERT fails, not replicated.
+# 4. Read-only statements still run under LOCK INSTANCE FOR BACKUP.
+# 5. Remote DDL from node_2 waits for node_1's backup lock. The holder (with
+#    wsrep_sync_wait=0) runs INSERT: it fails with
+#    ER_CANT_EXECUTE_WITH_BACKUP_LOCK and is not replicated, instead of being
+#    replicated and then hanging. After UNLOCK INSTANCE the DDL applies and the
+#    nodes converge.
+# 6. After UNLOCK, INSERT on node_1 is replicated normally.
+# 7. Cleanup.
+#
+################################################################################
+--source include/galera_cluster.inc
+
+--echo #
+--echo # 1. Create table t1 on node_1, wait for it on node_2.
+--echo #
+
+--connection node_1
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, 10);
+
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 't1' AND TABLE_SCHEMA = 'test'
+--source include/wait_condition.inc
+
+--echo #
+--echo # 2. LOCK INSTANCE FOR BACKUP: INSERT is rejected, not replicated.
+--echo #
+
+--connection node_1
+--let $wsrep_last_committed_before = `SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'wsrep_last_committed'`
+
+LOCK INSTANCE FOR BACKUP;
+--error ER_CANT_EXECUTE_WITH_BACKUP_LOCK
+INSERT INTO t1 VALUES (2, 20);
+
+--let $assert_text = wsrep_last_committed must not advance on node_1 -- INSERT was not replicated
+--let $assert_cond = (SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = "wsrep_last_committed") = $wsrep_last_committed_before
+--source include/assert.inc
+
+--let $assert_text = row (2, 20) must not exist on node_1
+--let $assert_cond = COUNT(*) = 0 FROM t1 WHERE id = 2
+--source include/assert.inc
+
+UNLOCK INSTANCE;
+
+--echo #
+--echo # 3. LOCK TABLES FOR BACKUP: INSERT is rejected, not replicated.
+--echo #
+
+--let $wsrep_last_committed_before = `SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'wsrep_last_committed'`
+
+LOCK TABLES FOR BACKUP;
+--error ER_CANT_EXECUTE_WITH_BACKUP_LOCK
+INSERT INTO t1 VALUES (3, 30);
+
+--let $assert_text = wsrep_last_committed must not advance on node_1 -- INSERT under LOCK TABLES FOR BACKUP was not replicated
+--let $assert_cond = (SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = "wsrep_last_committed") = $wsrep_last_committed_before
+--source include/assert.inc
+
+--let $assert_text = row (3, 30) must not exist on node_1
+--let $assert_cond = COUNT(*) = 0 FROM t1 WHERE id = 3
+--source include/assert.inc
+
+UNLOCK TABLES;
+
+--echo #
+--echo # 4. Read-only statements still run under LOCK INSTANCE FOR BACKUP.
+--echo #
+
+LOCK INSTANCE FOR BACKUP;
+SELECT COUNT(*) AS rows_in_t1 FROM t1;
+UNLOCK INSTANCE;
+
+--echo #
+--echo # 5. Remote DDL waits for the backup lock on node_1; the holder's INSERT
+--echo #    (wsrep_sync_wait=0) is refused and not replicated.
+--echo #
+
+--connection node_1
+# The galera suite runs with wsrep_sync_wait=15. With it, the holder's INSERT
+# waits in the causal read for the blocked remote DDL and fails with
+# ER_LOCK_WAIT_TIMEOUT before it executes, so nothing is replicated anyway.
+# The deadlock needs the holder's write to be replicated, which happens with
+# wsrep_sync_wait=0 (or inside an open transaction), so test that case.
+--let $wsrep_sync_wait_orig = `SELECT @@session.wsrep_sync_wait`
+SET SESSION wsrep_sync_wait = 0;
+LOCK INSTANCE FOR BACKUP;
+
+--connection node_2
+--send ALTER TABLE t1 ADD KEY k_a (a)
+
+--connection node_1
+# Wait until the remote DDL's applier on node_1 is blocked on the backup lock.
+--let $wait_condition = SELECT COUNT(*) = 1 FROM performance_schema.metadata_locks WHERE OBJECT_TYPE = 'BACKUP LOCK' AND LOCK_STATUS = 'PENDING'
+--source include/wait_condition.inc
+
+--error ER_CANT_EXECUTE_WITH_BACKUP_LOCK
+INSERT INTO t1 VALUES (4, 40);
+
+UNLOCK INSTANCE;
+--eval SET SESSION wsrep_sync_wait = $wsrep_sync_wait_orig
+
+--connection node_2
+--reap
+
+--connection node_1
+--let $wait_condition = SELECT COUNT(*) = 1 FROM information_schema.statistics WHERE TABLE_NAME = "t1" AND INDEX_NAME = "k_a" AND TABLE_SCHEMA = DATABASE()
+--source include/wait_condition.inc
+
+--let $assert_text = row (4, 40) must not exist on node_1 -- refused INSERT was not replicated
+--let $assert_cond = COUNT(*) = 0 FROM t1 WHERE id = 4
+--source include/assert.inc
+
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 1 FROM information_schema.statistics WHERE TABLE_NAME = "t1" AND INDEX_NAME = "k_a" AND TABLE_SCHEMA = DATABASE()
+--source include/wait_condition.inc
+
+--let $assert_text = row (4, 40) must not exist on node_2 either
+--let $assert_cond = COUNT(*) = 0 FROM t1 WHERE id = 4
+--source include/assert.inc
+
+--echo #
+--echo # 6. After UNLOCK, INSERT on node_1 is replicated normally.
+--echo #
+
+--connection node_1
+INSERT INTO t1 VALUES (6, 60);
+
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 1 FROM t1 WHERE id = 6
+--source include/wait_condition.inc
+
+--echo #
+--echo # 7. Cleanup.
+--echo #
+
+--connection node_1
+DROP TABLE t1;

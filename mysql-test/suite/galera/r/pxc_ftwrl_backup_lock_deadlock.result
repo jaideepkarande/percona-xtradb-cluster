@@ -14,9 +14,10 @@ CREATE TABLE t1 (id INT PRIMARY KEY, a INT);
 #
 LOCK INSTANCE FOR BACKUP;
 CREATE TABLE t2 (id INT PRIMARY KEY, a INT);
+ERROR HY000: Can't execute the query because you have a conflicting backup lock
 FLUSH TABLES WITH READ LOCK;
 CREATE TABLE t3 (id INT PRIMARY KEY, a INT);
-ERROR HY000: Can't execute the query because you have a conflicting read lock
+ERROR HY000: Can't execute the query because you have a conflicting backup lock
 UNLOCK TABLES;
 UNLOCK INSTANCE;
 #
