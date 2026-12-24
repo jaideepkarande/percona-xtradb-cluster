@@ -596,6 +596,65 @@ extern "C" void wsrep_handle_fatal_signal(int) { wsrep_sst_cancel(false); }
 */
 void wsrep_abort_cb(void) { wsrep_sst_cancel(false); }
 
+// Counts the calling donor thread as running for as long as the guard lives.
+// Declare it first in the thread function, so that everything else the
+// thread owns is destroyed before the thread is reported as finished.
+// sst_donate_other() returns only after the thread has signalled it, so the
+// thread is counted before the caller, a wsrep thread, can be closed by a
+// shutdown.
+class Sst_donor_thread_guard {
+ public:
+  Sst_donor_thread_guard() {
+    mysql_mutex_lock(&LOCK_wsrep_sst);
+    ++running_;
+    mysql_mutex_unlock(&LOCK_wsrep_sst);
+  }
+  ~Sst_donor_thread_guard() {
+    mysql_mutex_lock(&LOCK_wsrep_sst);
+    --running_;
+    mysql_cond_broadcast(&COND_wsrep_sst);
+    mysql_mutex_unlock(&LOCK_wsrep_sst);
+  }
+  Sst_donor_thread_guard(const Sst_donor_thread_guard &) = delete;
+  Sst_donor_thread_guard &operator=(const Sst_donor_thread_guard &) = delete;
+
+  // True while a donor thread has not finished. The caller must hold
+  // LOCK_wsrep_sst.
+  static bool any_running() {
+    mysql_mutex_assert_owner(&LOCK_wsrep_sst);
+    return running_ > 0;
+  }
+
+ private:
+  // Number of donor threads that have not finished yet. Protected by
+  // LOCK_wsrep_sst, changes are signalled on COND_wsrep_sst.
+  static inline int running_ = 0;
+};
+
+void wsrep_sst_donor_shutdown() {
+  mysql_mutex_lock(&LOCK_wsrep_sst);
+  if (Sst_donor_thread_guard::any_running()) {
+    WSREP_INFO("Waiting for the SST donor thread to finish");
+  }
+  while (Sst_donor_thread_guard::any_running()) {
+    /*
+      The donor thread waits for its SST script. Terminate the script, so
+      that the thread does not keep the shutdown waiting until the transfer
+      completes. The check is repeated, because the thread may not have
+      started the script yet.
+    */
+    if (sst_process) {
+      WSREP_INFO("Terminating SST process");
+      sst_process->terminate();
+      sst_process = NULL;
+    }
+    struct timespec abstime;
+    set_timespec(&abstime, 1);
+    mysql_cond_timedwait(&COND_wsrep_sst, &LOCK_wsrep_sst, &abstime);
+  }
+  mysql_mutex_unlock(&LOCK_wsrep_sst);
+}
+
 static void *sst_joiner_thread(void *a) {
   sst_thread_arg *arg = (sst_thread_arg *)a;
   int err = 1;
@@ -1373,6 +1432,7 @@ int wsrep_remove_sst_user(bool initialize_thread) {
 }
 
 static void *sst_donor_thread(void *a) {
+  Sst_donor_thread_guard donor_thread_guard;
   sst_thread_arg *arg = (sst_thread_arg *)a;
   sst_auth const auth(arg->auth_container);
 

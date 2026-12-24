@@ -24,6 +24,12 @@
 --let $sst_sent_action = shutdown
 --source suite/galera/include/pxc_donor_sst_sent.inc
 
+# The shutdown waits until the donor thread has finished, before the provider
+# is unloaded and the server state is destroyed
+--let $sst_sent_hold = before
+--let $sst_sent_action = shutdown
+--source suite/galera/include/pxc_donor_sst_sent.inc
+
 # sst_sent() called after replication was stopped is not passed to the
 # closed provider
 --let $sst_sent_hold = before

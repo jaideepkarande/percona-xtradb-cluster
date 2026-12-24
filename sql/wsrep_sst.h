@@ -37,6 +37,11 @@ extern const char *wsrep_sst_allowed_methods;
 /*! Cancel the SST script if it is running */
 extern void wsrep_sst_cancel(bool call_wsrep_cb);
 
+/*! Terminate the SST script of a running donation and wait until the donor
+    thread has finished. Called on server shutdown, before the provider is
+    unloaded. */
+extern void wsrep_sst_donor_shutdown();
+
 /**
    Return a string containing the state transfer request string.
    Note that the string may contain a '\0' in the middle.

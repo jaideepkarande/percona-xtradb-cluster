@@ -18,7 +18,8 @@
 #
 # $sst_sent_action
 #   disconnect  SET GLOBAL wsrep_cluster_address = ''.
-#   shutdown    SHUTDOWN of node_2 (only with $sst_sent_hold = inside).
+#   shutdown    SHUTDOWN of node_2. With $sst_sent_hold = before the shutdown
+#               must wait until the donor thread has finished.
 #   reconnect   Replication is stopped and started again before the donor
 #               thread is released (only with $sst_sent_hold = before).
 #
@@ -107,45 +108,6 @@ if ($sst_sent_hold == inside)
   --reap
   --disconnect node_2a
 
-  if ($sst_sent_action == shutdown)
-  {
-    # performance_schema.error_log does not survive the restart of node_2,
-    # the log written while it was shutting down is checked in the file
-    --connection node_1
-    --let $assert_text = node_2 must not report sst_sent() to a closed provider
-    --let $assert_file = $node_2_log_error
-    --let $assert_select = sst sent called when not SST donor
-    --let $assert_count = 0
-    --source include/assert_grep.inc
-
-    --let $assert_text = sst_sent() on node_2 must not fail
-    --let $assert_file = $node_2_log_error
-    --let $assert_select = wsrep::sst_sent\(\) returned an error
-    --let $assert_count = 0
-    --source include/assert_grep.inc
-
-    --echo # Restart node_2
-    --connection node_2
-    --let $_expect_file_name = $MYSQLTEST_VARDIR/tmp/mysqld.2.expect
-    --let $restart_parameters = restart
-    --source include/start_mysqld.inc
-    --source include/galera_wait_ready.inc
-
-    # The donor thread drops the SST user after sst_sent(), but the shutdown
-    # may have closed its session first (it is not dropped on startup).
-    # Remove a leftover locally so that the next scenario starts from the
-    # same state.
-    --disable_query_log
-    --disable_warnings
-    SET SESSION wsrep_on = OFF;
-    SET SESSION sql_log_bin = OFF;
-    DROP USER IF EXISTS 'mysql.pxc.sst.user'@localhost;
-    SET SESSION sql_log_bin = ON;
-    SET SESSION wsrep_on = ON;
-    --enable_warnings
-    --enable_query_log
-  }
-
   if ($sst_sent_action == disconnect)
   {
     # Stopping replication has closed the connection node_2, open it again
@@ -173,56 +135,128 @@ if ($sst_sent_hold == before)
   SET DEBUG_SYNC = 'now WAIT_FOR reached_wsrep_donor_before_sst_sent';
   SET GLOBAL debug = '-d,syncpoint_wsrep_donor_before_sst_sent';
 
-  --echo # Stop replication on node_2 while the donor thread is held
-  # Other client connections on node_2 are closed by this
-  SET GLOBAL wsrep_cluster_address = '';
-
-  if ($sst_sent_action == disconnect)
+  if ($sst_sent_action == shutdown)
   {
-    --echo # Let the donor thread report the end of the SST
-    SET DEBUG_SYNC = 'now SIGNAL continue_wsrep_donor_before_sst_sent';
-
-    --echo # The end of the SST is not passed to the closed provider
-    # The node is disconnected: no sync wait
+    # The node stays usable while the shutdown waits for the donor thread
     SET SESSION wsrep_sync_wait = 0;
-    --let $wait_condition = SELECT COUNT(*) > $skipped_before FROM performance_schema.error_log WHERE DATA LIKE "%not reporting the end of the SST to the provider%"
-    --source include/wait_condition.inc
-    SET SESSION wsrep_sync_wait = DEFAULT;
+    --let $donor_waits_before = `SELECT COUNT(*) FROM performance_schema.error_log WHERE DATA LIKE "%Waiting for the SST donor thread to finish%"`
 
-    # The donor thread drops the SST user after sst_sent(). Let it finish
-    # before reconnecting: restarting replication closes the local sessions,
-    # including the one dropping the user.
-    SET SESSION wsrep_on = OFF;
-    --let $wait_condition = SELECT COUNT(*) = 0 FROM mysql.user WHERE user = 'mysql.pxc.sst.user'
+    --echo # Shut down node_2 while the donor thread is held
+    --connect node_2a, 127.0.0.1, root, , test, $NODE_MYPORT_2
+    --exec echo "wait" > $MYSQLTEST_VARDIR/tmp/mysqld.2.expect
+    --send SHUTDOWN
+
+    --echo # The shutdown must wait for the donor thread
+    --connection node_2
+    --let $wait_condition = SELECT COUNT(*) > $donor_waits_before FROM performance_schema.error_log WHERE DATA LIKE "%Waiting for the SST donor thread to finish%"
     --source include/wait_condition.inc
-    SET SESSION wsrep_on = ON;
+
+    --echo # Let the donor thread continue
+    # Releasing the donor thread lets the server close this connection,
+    # possibly before the reply is read
+    --error 0,CR_SERVER_LOST,CR_SERVER_GONE_ERROR
+    SET DEBUG_SYNC = 'now SIGNAL continue_wsrep_donor_before_sst_sent';
+    --source include/wait_until_disconnected.inc
+
+    --connection node_2a
+    --error 0,CR_SERVER_LOST,CR_SERVER_GONE_ERROR
+    --reap
+    --disconnect node_2a
   }
 
-  --echo # Reconnect node_2 to the cluster
-  --disable_query_log
-  --eval SET GLOBAL wsrep_cluster_address = '$node_2_cluster_address'
-  --enable_query_log
+  if ($sst_sent_action != shutdown)
+  {
+    --echo # Stop replication on node_2 while the donor thread is held
+    # Other client connections on node_2 are closed by this
+    SET GLOBAL wsrep_cluster_address = '';
+
+    if ($sst_sent_action == disconnect)
+    {
+      --echo # Let the donor thread report the end of the SST
+      SET DEBUG_SYNC = 'now SIGNAL continue_wsrep_donor_before_sst_sent';
+
+      --echo # The end of the SST is not passed to the closed provider
+      # The node is disconnected: no sync wait
+      SET SESSION wsrep_sync_wait = 0;
+      --let $wait_condition = SELECT COUNT(*) > $skipped_before FROM performance_schema.error_log WHERE DATA LIKE "%not reporting the end of the SST to the provider%"
+      --source include/wait_condition.inc
+      SET SESSION wsrep_sync_wait = DEFAULT;
+
+      # The donor thread drops the SST user after sst_sent(). Let it finish
+      # before reconnecting: restarting replication closes the local sessions,
+      # including the one dropping the user.
+      SET SESSION wsrep_on = OFF;
+      --let $wait_condition = SELECT COUNT(*) = 0 FROM mysql.user WHERE user = 'mysql.pxc.sst.user'
+      --source include/wait_condition.inc
+      SET SESSION wsrep_on = ON;
+    }
+
+    --echo # Reconnect node_2 to the cluster
+    --disable_query_log
+    --eval SET GLOBAL wsrep_cluster_address = '$node_2_cluster_address'
+    --enable_query_log
+    --source include/galera_wait_ready.inc
+
+    if ($sst_sent_action == reconnect)
+    {
+      --echo # Let the donor thread report the end of the SST
+      SET DEBUG_SYNC = 'now SIGNAL continue_wsrep_donor_before_sst_sent';
+
+      --echo # The end of the SST is not passed to the new connection
+      --let $wait_condition = SELECT COUNT(*) > $skipped_before FROM performance_schema.error_log WHERE DATA LIKE "%not reporting the end of the SST to the provider%"
+      --source include/wait_condition.inc
+
+      # The donor thread drops the SST user after sst_sent(), let it finish so
+      # that the next scenario starts from the same state
+      SET SESSION wsrep_on = OFF;
+      --let $wait_condition = SELECT COUNT(*) = 0 FROM mysql.user WHERE user = 'mysql.pxc.sst.user'
+      --source include/wait_condition.inc
+      SET SESSION wsrep_on = ON;
+    }
+
+    SET DEBUG_SYNC = 'RESET';
+  }
+}
+
+if ($sst_sent_action == shutdown)
+{
+  # performance_schema.error_log does not survive the restart of node_2,
+  # the log written while it was shutting down is checked in the file
+  --connection node_1
+  --let $assert_text = node_2 must not report sst_sent() to a closed provider
+  --let $assert_file = $node_2_log_error
+  --let $assert_select = sst sent called when not SST donor
+  --let $assert_count = 0
+  --source include/assert_grep.inc
+
+  --let $assert_text = sst_sent() on node_2 must not fail
+  --let $assert_file = $node_2_log_error
+  --let $assert_select = wsrep::sst_sent\(\) returned an error
+  --let $assert_count = 0
+  --source include/assert_grep.inc
+
+  --echo # Restart node_2
+  --connection node_2
+  --let $_expect_file_name = $MYSQLTEST_VARDIR/tmp/mysqld.2.expect
+  --let $restart_parameters = restart
+  --source include/start_mysqld.inc
   --source include/galera_wait_ready.inc
 
-  if ($sst_sent_action == reconnect)
-  {
-    --echo # Let the donor thread report the end of the SST
-    SET DEBUG_SYNC = 'now SIGNAL continue_wsrep_donor_before_sst_sent';
-
-    --echo # The end of the SST is not passed to the new connection
-    --let $wait_condition = SELECT COUNT(*) > $skipped_before FROM performance_schema.error_log WHERE DATA LIKE "%not reporting the end of the SST to the provider%"
-    --source include/wait_condition.inc
-
-    # The donor thread drops the SST user after sst_sent(), let it finish so
-    # that the next scenario starts from the same state
-    SET SESSION wsrep_on = OFF;
-    --let $wait_condition = SELECT COUNT(*) = 0 FROM mysql.user WHERE user = 'mysql.pxc.sst.user'
-    --source include/wait_condition.inc
-    SET SESSION wsrep_on = ON;
-  }
-
-  SET DEBUG_SYNC = 'RESET';
+  # The donor thread drops the SST user after sst_sent(), but the shutdown
+  # may have closed its session first (it is not dropped on startup).
+  # Remove a leftover locally so that the next scenario starts from the
+  # same state.
+  --disable_query_log
+  --disable_warnings
+  SET SESSION wsrep_on = OFF;
+  SET SESSION sql_log_bin = OFF;
+  DROP USER IF EXISTS 'mysql.pxc.sst.user'@localhost;
+  SET SESSION sql_log_bin = ON;
+  SET SESSION wsrep_on = ON;
+  --enable_warnings
+  --enable_query_log
 }
+
 
 --let $wait_condition = SELECT VARIABLE_VALUE = 2 FROM performance_schema.global_status WHERE VARIABLE_NAME = 'wsrep_cluster_size'
 --source include/wait_condition.inc

@@ -35,6 +35,24 @@ include/assert_grep.inc [sst_sent() on node_2 must not fail]
 # Restart node_2
 # restart
 #
+# Scenario: donor thread held before sst_sent(), shutdown
+#
+SET GLOBAL debug = '+d,syncpoint_wsrep_donor_before_sst_sent';
+# Restart node_1, it rejoins with IST from node_2
+# restart
+SET DEBUG_SYNC = 'now WAIT_FOR reached_wsrep_donor_before_sst_sent';
+SET GLOBAL debug = '-d,syncpoint_wsrep_donor_before_sst_sent';
+SET SESSION wsrep_sync_wait = 0;
+# Shut down node_2 while the donor thread is held
+SHUTDOWN;
+# The shutdown must wait for the donor thread
+# Let the donor thread continue
+SET DEBUG_SYNC = 'now SIGNAL continue_wsrep_donor_before_sst_sent';
+include/assert_grep.inc [node_2 must not report sst_sent() to a closed provider]
+include/assert_grep.inc [sst_sent() on node_2 must not fail]
+# Restart node_2
+# restart
+#
 # Scenario: donor thread held before sst_sent(), disconnect
 #
 SET GLOBAL debug = '+d,syncpoint_wsrep_donor_before_sst_sent';

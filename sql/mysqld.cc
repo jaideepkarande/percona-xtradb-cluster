@@ -4438,6 +4438,12 @@ extern "C" void *signal_hand(void *arg [[maybe_unused]]) {
 #ifdef WITH_WSREP
           /* Stop wsrep threads in case they are running. */
           if (wsrep_running_threads > 0) wsrep_shutdown_replication();
+          /*
+            A donor thread is not a wsrep thread and may still be running.
+            It must finish before the provider is unloaded and before the
+            server state and the mutexes it uses are destroyed.
+          */
+          if (WSREP_ON) wsrep_sst_donor_shutdown();
 #endif /* WITH_WSREP */
 
           close_connections();
